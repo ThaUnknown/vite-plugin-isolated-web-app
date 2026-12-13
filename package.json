@@ -45,7 +45,8 @@
     "test:watch": "vitest",
     "verify:bundle": "node scripts/verify-bundle.ts",
     "typecheck": "tsc",
-    "lint": "eslint ."
+    "lint": "eslint .",
+    "prepublishOnly": "pnpm lint && pnpm typecheck && pnpm test && pnpm build"
   },
   "dependencies": {
     "@puppeteer/browsers": "^3.3.2",
