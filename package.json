@@ -23,7 +23,6 @@
     "chromeos",
     "pwa"
   ],
-  "private": true,
   "type": "module",
   "exports": {
     ".": {
