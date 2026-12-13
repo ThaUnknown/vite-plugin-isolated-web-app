@@ -1,0 +1,59 @@
+{
+  "name": "vite-plugin-isolated-web-app",
+  "version": "0.1.0",
+  "description": "Vite plugin and Vitest browser provider for Chrome Isolated Web Apps",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./vitest": {
+      "types": "./dist/vitest.d.ts",
+      "import": "./dist/vitest.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json && node -e \"require('node:fs').cpSync('src/assets', 'dist/assets', { recursive: true })\"",
+    "dev": "vite",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "verify:bundle": "node scripts/verify-bundle.ts",
+    "typecheck": "tsc",
+    "lint": "eslint ."
+  },
+  "dependencies": {
+    "@puppeteer/browsers": "^3.3.2",
+    "puppeteer-core": "^26.1.0",
+    "rfc4648": "^1.5.4",
+    "rollup-plugin-webbundle": "^0.2.0",
+    "wbn-sign": "^0.3.3"
+  },
+  "peerDependencies": {
+    "@vitest/browser": "^5.0.0",
+    "vite": "^8.0.0",
+    "vitest": "^5.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@vitest/browser": {
+      "optional": true
+    },
+    "vitest": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@vitest/browser": "^5.1.2",
+    "eslint": "^9.39.5",
+    "eslint-config-standard-universal": "^1.0.10",
+    "globals": "^17.15.0",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.2",
+    "vitest": "^5.1.2"
+  }
+}
