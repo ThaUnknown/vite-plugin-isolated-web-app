@@ -1,6 +1,6 @@
 {
   "name": "vite-plugin-isolated-web-app",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Vite plugin and Vitest browser provider for Chrome Isolated Web Apps",
   "keywords": [
     "isolated-web-app",
@@ -43,6 +43,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "verify:bundle": "node scripts/verify-bundle.ts",
+    "verify:shared": "node scripts/verify-shared.ts",
     "typecheck": "tsc",
     "lint": "eslint .",
     "prepublishOnly": "pnpm lint && pnpm typecheck && pnpm test && pnpm build"

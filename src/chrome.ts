@@ -1,14 +1,32 @@
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 
 import { Browser as BrowserName, detectBrowserPlatform, install, resolveBuildId } from '@puppeteer/browsers'
-import puppeteer, { type Browser, type CDPSession, type Page, type Target } from 'puppeteer-core'
+import puppeteer, { type Browser, type CDPSession, type Page, type Protocol, type Target } from 'puppeteer-core'
 import { base32 } from 'rfc4648'
 import { getBundleId } from 'wbn-sign'
+
+import { connectToSharedChrome } from './shared-chrome.ts'
+
+/** Switches that turn off parts of Chrome that most tests do not need. */
+const PRESETS = {
+  /** Without the GPU and its software replacement. WebGL and WebGPU do not work. */
+  'no-gpu': ['--disable-gpu', '--disable-software-rasterizer'],
+  /** Without the spare renderer process, the downloads of components, and the requests to Google Search and AI Mode at the start. */
+  'no-background': [
+    '--disable-component-update', '--disable-domain-reliability', '--no-pings',
+    '--disable-features=SpareRendererForSitePerProcess,PreconnectToSearch,AimEnabled'
+  ],
+  /** Without the zygote processes of Linux. Chrome accepts this only without its sandbox. */
+  'no-zygote': process.platform === 'linux' ? ['--no-zygote', '--no-sandbox'] : []
+}
+
+export type ChromePreset = keyof typeof PRESETS
 
 export interface ChromeOptions {
   /** The default is `chrome`. Set `CHROME_PATH` to use a different binary. */
@@ -17,16 +35,28 @@ export interface ChromeOptions {
   args?: string[]
   /** `chrome://flags` entries. Add `@<index>` to select an option. The default is `@1`. */
   flags?: string[]
+  /** Parts of Chrome to turn off. */
+  presets?: ChromePreset[]
+  /** Permissions that the app gets without a prompt, for example `localNetwork`. */
+  permissions?: Protocol.Browser.PermissionType[]
+  /** Use one headless Chrome for all processes that have the same Chrome options. */
+  shared?: boolean
 }
 
-type Warn = (message: string) => void
+export interface InstallOptions {
+  appOrigin: string
+  installUrl: string
+  permissions?: Protocol.Browser.PermissionType[]
+}
+
+export type Warn = (message: string) => void
 
 export const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error))
 
 const PROFILE_PREFIX = 'iwa-chrome-profile-'
 const PROFILE_PATTERN = new RegExp(`^${PROFILE_PREFIX}(\\d+)-`)
-// Exists while the app is installed.
-const APP_FILE = 'isolated-web-app.json'
+// Lists the installed apps.
+const APPS_FILE = 'isolated-web-apps.json'
 const SIGNAL_EXIT_CODES = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 } as const
 
 async function resolveExecutable (browser: ChromeOptions['browser']): Promise<{ executablePath: string } | { channel: 'chrome' }> {
@@ -42,6 +72,8 @@ async function resolveExecutable (browser: ChromeOptions['browser']): Promise<{ 
 }
 
 async function startChrome (profileDir: string, options: ChromeOptions): Promise<{ browser: Browser, session: CDPSession }> {
+  const unknownPreset = options.presets?.find((preset) => !Object.hasOwn(PRESETS, preset))
+  if (unknownPreset) throw new Error(`Unknown Chrome preset: ${unknownPreset}. Presets: ${Object.keys(PRESETS).join(', ')}`)
   const browser = await puppeteer.launch({
     ...(await resolveExecutable(options.browser)),
     headless: options.headless ?? true,
@@ -57,6 +89,9 @@ async function startChrome (profileDir: string, options: ChromeOptions): Promise
       // Enables the `PWA` CDP domain.
       '--enable-devtools-pwa-handler',
       '--no-startup-window',
+      // "Search in Chrome" adds a system tray icon and a global keyboard shortcut, also in headless mode.
+      '--disable-features=OmniboxEverywhere',
+      ...(options.presets ?? []).flatMap((preset) => PRESETS[preset]),
       ...(options.args ?? [])
     ]
   })
@@ -74,15 +109,20 @@ async function uninstall (session: CDPSession, appOrigin: string, warn: Warn): P
   }
 }
 
-async function uninstallWithNewChrome (profileDir: string, appOrigin: string, options: ChromeOptions, warn: Warn): Promise<boolean> {
+/** Return the apps that are still installed. */
+async function uninstallWithNewChrome (profileDir: string, appOrigins: string[], options: ChromeOptions, warn: Warn): Promise<string[]> {
   let browser: Browser | undefined
+  const installed: string[] = []
   try {
     const chrome = await startChrome(profileDir, { ...options, headless: true })
     browser = chrome.browser
-    return await uninstall(chrome.session, appOrigin, warn)
+    for (const appOrigin of appOrigins) {
+      if (!(await uninstall(chrome.session, appOrigin, warn))) installed.push(appOrigin)
+    }
+    return installed
   } catch (error) {
-    warn(`cannot start Chrome to uninstall ${appOrigin}: ${errorMessage(error)}`)
-    return false
+    warn(`cannot start Chrome to uninstall ${appOrigins.join(', ')}: ${errorMessage(error)}`)
+    return appOrigins
   } finally {
     await browser?.close()
   }
@@ -103,6 +143,28 @@ async function removeProfile (profileDir: string, warn: Warn): Promise<void> {
   }
 }
 
+const readApps = (profileDir: string): string[] => {
+  const file = join(profileDir, APPS_FILE)
+  return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) as string[] : []
+}
+
+/** A killed process leaves its Chrome, which locks the profile. */
+async function closeOrphanedChrome (profileDir: string): Promise<void> {
+  const portFile = join(profileDir, 'DevToolsActivePort')
+  if (!existsSync(portFile)) return
+  const [port, path] = readFileSync(portFile, 'utf8').split('\n')
+  let browser: Browser
+  try {
+    browser = await puppeteer.connect({ browserWSEndpoint: `ws://127.0.0.1:${port}${path}` })
+  } catch {
+    // Chrome does not run.
+    return
+  }
+  await browser.close()
+  const isLocked = () => readdirSync(profileDir).some((name) => name === 'lockfile' || name === 'SingletonLock')
+  for (let tries = 0; tries < 100 && isLocked(); tries++) await delay(100)
+}
+
 function isProcessRunning (pid: number): boolean {
   try {
     process.kill(pid, 0)
@@ -118,18 +180,17 @@ async function cleanUpOrphanedProfiles (options: ChromeOptions, warn: Warn): Pro
     const owner = PROFILE_PATTERN.exec(name)?.[1]
     if (!owner || isProcessRunning(Number(owner))) continue
     const profileDir = join(tmpdir(), name)
-    const appFile = join(profileDir, APP_FILE)
-    if (existsSync(appFile)) {
-      const { appOrigin } = JSON.parse(readFileSync(appFile, 'utf8')) as { appOrigin: string }
-      if (!(await uninstallWithNewChrome(profileDir, appOrigin, options, warn))) continue
-    }
+    const appOrigins = readApps(profileDir)
+    if (appOrigins.length > 0 && (await uninstallWithNewChrome(profileDir, appOrigins, options, warn)).length > 0) continue
     await removeProfile(profileDir, warn)
   }
 }
 
 function writeFlags (profileDir: string, flags: string[]): void {
   const experiments = flags.map((flag) => (flag.includes('@') ? flag : `${flag}@1`))
-  writeFileSync(join(profileDir, 'Local State'), JSON.stringify({ browser: { enabled_labs_experiments: experiments } }))
+  const file = join(profileDir, 'Local State')
+  const state = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) as { browser?: object } : {}
+  writeFileSync(file, JSON.stringify({ ...state, browser: { ...state.browser, enabled_labs_experiments: experiments } }))
 }
 
 // Headless Chrome reports app windows as `page`, headed Chrome as `other`.
@@ -138,29 +199,100 @@ const isWindowOf = (appOrigin: string, target: Target) =>
 
 type AppSource = { devServerUrl: string } | { bundleFile: string }
 
+/** A Chrome process. It has its own temporary profile, or a profile that stays for the next start. */
+export class ChromeProcess {
+  browser: Browser
+  session: CDPSession
+  _profileDir: string
+  _keepProfile: boolean
+  _options: ChromeOptions
+  _warn: Warn
+  _appOrigins: Set<string>
+
+  constructor (browser: Browser, session: CDPSession, profileDir: string, keepProfile: boolean, options: ChromeOptions, warn: Warn) {
+    this.browser = browser
+    this.session = session
+    this._profileDir = profileDir
+    this._keepProfile = keepProfile
+    this._options = options
+    this._warn = warn
+    this._appOrigins = new Set(readApps(profileDir))
+  }
+
+  /** Only one process at a time can use a `lastingProfileDir`. */
+  static async start (options: ChromeOptions, warn: Warn, lastingProfileDir?: string): Promise<ChromeProcess> {
+    await cleanUpOrphanedProfiles(options, warn)
+    const profileDir = lastingProfileDir ?? mkdtempSync(join(tmpdir(), `${PROFILE_PREFIX}${process.pid}-`))
+    if (lastingProfileDir) {
+      mkdirSync(profileDir, { recursive: true, mode: 0o700 })
+      await closeOrphanedChrome(profileDir)
+      // Chrome does not delete all storage of an uninstalled app.
+      await rm(join(profileDir, 'Default', 'Storage', 'ext'), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+    }
+    try {
+      if (options.flags?.length) writeFlags(profileDir, options.flags)
+      const { browser, session } = await startChrome(profileDir, options)
+      const chrome = new ChromeProcess(browser, session, profileDir, lastingProfileDir !== undefined, options, warn)
+      // The apps of a process that was killed.
+      await chrome.uninstallAll()
+      return chrome
+    } catch (error) {
+      // The next start gets a new profile, also if this one is damaged.
+      await removeProfile(profileDir, warn)
+      throw error
+    }
+  }
+
+  async install ({ appOrigin, installUrl, permissions }: InstallOptions): Promise<void> {
+    if (this._appOrigins.has(appOrigin)) throw new Error(`${appOrigin} is already installed in this Chrome`)
+    await this.session.send('PWA.install', { manifestId: appOrigin, installUrlOrBundleUrl: installUrl })
+    this._appOrigins.add(appOrigin)
+    this._saveApps()
+    // Chrome removes the permissions of all apps when the session that granted one of them ends.
+    if (permissions?.length) {
+      await this.session.send('Browser.grantPermissions', { origin: appOrigin.replace(/\/$/, ''), permissions })
+    }
+  }
+
+  async uninstall (appOrigin: string): Promise<void> {
+    if (!this.browser.connected || !(await uninstall(this.session, appOrigin, this._warn))) return
+    this._appOrigins.delete(appOrigin)
+    this._saveApps()
+  }
+
+  async uninstallAll (): Promise<void> {
+    for (const appOrigin of this._appOrigins) await this.uninstall(appOrigin)
+  }
+
+  async close (): Promise<void> {
+    await this.uninstallAll()
+    if (this.browser.connected) await this.browser.close()
+    // The next start uninstalls the apps that are left.
+    if (this._keepProfile) return
+    let installed = [...this._appOrigins]
+    // Chrome exited before the uninstall, for example after a crash.
+    if (installed.length > 0) installed = await uninstallWithNewChrome(this._profileDir, installed, this._options, this._warn)
+    if (installed.length === 0) await removeProfile(this._profileDir, this._warn)
+  }
+
+  _saveApps (): void {
+    writeFileSync(join(this._profileDir, APPS_FILE), JSON.stringify([...this._appOrigins]))
+  }
+}
+
+/** An installed app and its Chrome. */
 export class IsolatedWebAppChrome {
   appOrigin: string
   _browser: Browser
   _session: CDPSession
-  _profileDir: string
-  _options: ChromeOptions
-  _warn: Warn
+  _release: () => Promise<void>
   _closing?: Promise<void>
 
-  constructor (
-    appOrigin: string,
-    browser: Browser,
-    session: CDPSession,
-    profileDir: string,
-    options: ChromeOptions,
-    warn: Warn
-  ) {
+  constructor (appOrigin: string, browser: Browser, session: CDPSession, release: () => Promise<void>) {
     this.appOrigin = appOrigin
     this._browser = browser
     this._session = session
-    this._profileDir = profileDir
-    this._options = options
-    this._warn = warn
+    this._release = release
     for (const signal of Object.keys(SIGNAL_EXIT_CODES)) process.once(signal, this._closeOnSignal)
   }
 
@@ -169,25 +301,20 @@ export class IsolatedWebAppChrome {
       'bundleFile' in options
         ? [`isolated-app://${getBundleId(readFileSync(options.bundleFile))}/`, pathToFileURL(options.bundleFile).href]
         : [createDevModeProxyOrigin(), options.devServerUrl]
-    await cleanUpOrphanedProfiles(options, warn)
-    const profileDir = mkdtempSync(join(tmpdir(), `${PROFILE_PREFIX}${process.pid}-`))
-    let started: Awaited<ReturnType<typeof startChrome>>
-    try {
-      if (options.flags?.length) writeFlags(profileDir, options.flags)
-      started = await startChrome(profileDir, options)
-    } catch (error) {
-      await removeProfile(profileDir, warn)
-      throw error
+    const app = { appOrigin, installUrl, permissions: options.permissions }
+    // Only one window of a Chrome with a user interface has the focus.
+    if (options.shared && (options.headless ?? true)) {
+      const { browser, session, release } = await connectToSharedChrome(app, options, warn)
+      return new IsolatedWebAppChrome(appOrigin, browser, session, release)
     }
-    const chrome = new IsolatedWebAppChrome(appOrigin, started.browser, started.session, profileDir, options, warn)
+    const chrome = await ChromeProcess.start(options, warn)
     try {
-      await chrome._session.send('PWA.install', { manifestId: appOrigin, installUrlOrBundleUrl: installUrl })
-      writeFileSync(join(profileDir, APP_FILE), JSON.stringify({ appOrigin: chrome.appOrigin }))
+      await chrome.install(app)
     } catch (error) {
       await chrome.close()
       throw error
     }
-    return chrome
+    return new IsolatedWebAppChrome(appOrigin, chrome.browser, chrome.session, () => chrome.close())
   }
 
   async openWindow (path?: string): Promise<Page> {
@@ -214,21 +341,9 @@ export class IsolatedWebAppChrome {
   }
 
   close (): Promise<void> {
-    this._closing ??= this._uninstallAndClose()
-    return this._closing
-  }
-
-  async _uninstallAndClose (): Promise<void> {
     for (const signal of Object.keys(SIGNAL_EXIT_CODES)) process.off(signal, this._closeOnSignal)
-    const installed = existsSync(join(this._profileDir, APP_FILE))
-    let uninstalled = !installed
-    if (this._browser.connected) {
-      if (installed) uninstalled = await uninstall(this._session, this.appOrigin, this._warn)
-      await this._browser.close()
-    }
-    // Chrome exited before the uninstall, for example after a crash.
-    if (!uninstalled) uninstalled = await uninstallWithNewChrome(this._profileDir, this.appOrigin, this._options, this._warn)
-    if (uninstalled) await removeProfile(this._profileDir, this._warn)
+    this._closing ??= this._release()
+    return this._closing
   }
 
   // If another listener handles the signal, for example Vitest, that listener ends the process.

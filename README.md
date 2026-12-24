@@ -6,7 +6,7 @@ Run, test, and bundle Chrome [Isolated Web Apps](https://developer.chrome.com/do
 * `vitest` runs your browser tests inside an IWA.
 * `vite build` packs your app into a signed web bundle (`.swbn`).
 
-Each run uses a temporary Chrome profile and uninstalls the app when it stops.
+Each run uses a temporary Chrome profile and uninstalls the app when it stops. Test runs can also [share one Chrome](#share-one-chrome) with a profile that stays.
 
 ## Install
 
@@ -47,6 +47,9 @@ export default defineConfig({
         headless: false,                              // true | false, dev server only
         flags: ['enable-unframed-iwa'],               // chrome://flags entries, 'name@index' selects an option
         args: ['--enable-features=WebAppBorderless'], // extra Chrome switches
+        presets: ['no-gpu', 'no-background'],         // parts of Chrome to turn off
+        permissions: ['localNetwork'],                // granted without a prompt
+        shared: true,                                 // one Chrome for all test processes
       },
     }),
   ],
@@ -114,6 +117,21 @@ test('runs in an IWA', () => {
 })
 ```
 
+### Share one Chrome
+
+```ts
+provider: isolatedWebAppProvider({ shared: true, presets: ['no-gpu', 'no-background'] }),
+```
+
+Without `shared`, each Vitest process starts its own Chrome with its own profile. With `shared`, all processes with the same `browser`, `args`, `flags`, `presets` and `CHROME_PATH` use one headless Chrome. Each process installs its own app, so the origin and the storage of each app stay separate.
+
+A small background process owns Chrome. It uninstalls the app of a process that ends, also after a crash. It closes Chrome 10 seconds after the last process ends.
+
+The profile stays for the next run, in `~/.cache/vite-plugin-isolated-web-app`. The test apps and their storage do not stay. You can delete this directory when no test runs.
+
+* If Chrome crashes, all test runs that use it fail.
+* Use the `permissions` option. Do not call `Browser.grantPermissions` in a command: when that process ends, Chrome removes the permissions of all apps.
+
 ### Signed web bundle
 
 ```ts
@@ -169,6 +187,12 @@ Returns the Vitest browser provider. Import it from `vite-plugin-isolated-web-ap
 * `browser` — `'chrome'` (the default) or `'chrome-for-testing'`. Set `CHROME_PATH` to use a different binary.
 * `flags` — `chrome://flags` entries, for example `'enable-unframed-iwa'`. Add `@<index>` to select an option, for example `'enable-isolated-sandboxed-iframes@2'`.
 * `args` — Extra Chrome switches.
+* `presets` — Parts of Chrome to turn off:
+  * `'no-gpu'` — No GPU and no software replacement. WebGL and WebGPU do not work.
+  * `'no-background'` — No spare renderer process, no downloads of Chrome components, and no requests to Google Search and AI Mode at the start.
+  * `'no-zygote'` — No zygote processes. Only for Linux. It also turns off the Chrome sandbox, so use it only with code that you trust.
+* `permissions` — Permissions that the app gets without a prompt, for example `'localNetwork'` and `'loopbackNetwork'`. The names are the `PermissionType` values of the Chrome DevTools Protocol.
+* `shared` — Use one Chrome for all headless processes with the same options. The default is `false`. A Chrome with a window is never shared.
 * `headless` — The dev server shows a window. Tests use `test.browser.headless`.
 
 ## Manifest
@@ -202,6 +226,7 @@ To make a key, see [Generate signing keys](https://developer.chrome.com/docs/iwa
 pnpm dev             # open the demo app as an IWA
 pnpm test            # run test/ inside an IWA
 pnpm verify:bundle   # build the demo bundle and check it in Chrome
+pnpm verify:shared   # check that processes can share one Chrome
 pnpm typecheck
 pnpm lint
 pnpm build
