@@ -5,6 +5,7 @@ import { styleText } from 'node:util'
 import { signedWebBundle, type BundleOptions } from './bundle.ts'
 import { errorMessage, IsolatedWebAppChrome, type ChromeOptions } from './chrome.ts'
 import { createManifestRules, DEFAULT_ICON, MANIFEST_PATH, type WebAppManifest } from './manifest.ts'
+import { ScriptResponses } from './script-responses.ts'
 import {
   BOOTSTRAP_PATH,
   createBootstrapScript,
@@ -17,6 +18,7 @@ import {
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import type { Plugin, ViteDevServer } from 'vite'
+import type { ViteUserConfig } from 'vitest/config'
 
 export const PLUGIN_NAME = 'isolated-web-app'
 
@@ -30,6 +32,7 @@ export interface IsolatedWebAppOptions {
 
 export interface IsolatedWebAppPluginApi {
   chrome?: ChromeOptions
+  scriptResponses: ScriptResponses
 }
 
 const ISOLATION_HEADERS = {
@@ -52,6 +55,7 @@ function listFiles (directory: string): string[] {
 /** For Vitest, use it with `isolatedWebAppProvider()`. */
 export function isolatedWebApp (options: IsolatedWebAppOptions = {}): Array<Plugin<IsolatedWebAppPluginApi>> {
   const isVitest = Boolean(process.env.VITEST)
+  const scriptResponses = new ScriptResponses()
   const inlineScripts = new Map<string, string>()
   let publicDir = ''
   const manifestRules = createManifestRules(options.manifest, () => publicDir)
@@ -75,6 +79,7 @@ export function isolatedWebApp (options: IsolatedWebAppOptions = {}): Array<Plug
   }
 
   function handleRequest (request: IncomingMessage, response: ServerResponse, next: () => void) {
+    scriptResponses.track(request, response)
     const path = (request.url ?? '').split('?')[0]
     if (serveManifestFiles(path, response)) return
     if (!isVitest) return next()
@@ -98,11 +103,13 @@ export function isolatedWebApp (options: IsolatedWebAppOptions = {}): Array<Plug
   const mainPlugin: Plugin<IsolatedWebAppPluginApi> = {
     name: PLUGIN_NAME,
     enforce: 'pre',
-    api: { chrome: options.chrome },
+    api: { chrome: options.chrome, scriptResponses },
 
-    config (config, { command }) {
+    async config (config, { command }) {
       open = config.server?.open ?? true
+      const browser = isVitest ? config.test?.browser : undefined
       return {
+        ...(browser?.enabled ? { test: { browser: await browserDefaults(browser) } } : {}),
         server: {
           headers: ISOLATION_HEADERS,
           // The error overlay sets `innerHTML`, which Trusted Types block. Vitest turns HMR off.
@@ -134,7 +141,7 @@ export function isolatedWebApp (options: IsolatedWebAppOptions = {}): Array<Plug
       devServer = server
       // Run before the Vitest page middlewares.
       server.middlewares.stack.unshift({ route: '', handle: handleRequest })
-      if (!isVitest) openAppWithServer(server, options.chrome, open)
+      if (!isVitest) openAppWithServer(server, options.chrome, open, scriptResponses)
     },
 
     // In an IWA, `location.host` is the app ID, so point the WebSocket clients at localhost.
@@ -159,7 +166,20 @@ export function isolatedWebApp (options: IsolatedWebAppOptions = {}): Array<Plug
   return options.bundle ? [mainPlugin, signedWebBundle(options.bundle)] : [mainPlugin]
 }
 
-function openAppWithServer (server: ViteDevServer, chromeOptions: ChromeOptions | undefined, open: boolean | string): void {
+type BrowserConfig = NonNullable<NonNullable<ViteUserConfig['test']>['browser']>
+
+/** Vitest browser mode needs a provider and an instance. A project can still set its own. */
+async function browserDefaults ({ provider, instances }: BrowserConfig): Promise<BrowserConfig> {
+  // Projects without Vitest do not have `@vitest/browser`.
+  const { isolatedWebAppProvider } = await import('./provider.ts')
+  return {
+    ...(provider ? {} : { provider: isolatedWebAppProvider() }),
+    ...(instances?.length ? {} : { instances: [{ browser: 'chrome' }] })
+  }
+}
+
+function openAppWithServer (server: ViteDevServer, chromeOptions: ChromeOptions | undefined, open: boolean | string,
+  scriptResponses: ScriptResponses): void {
   const httpServer = server.httpServer
   if (!httpServer) return
   const logger = server.config.logger
@@ -176,6 +196,7 @@ function openAppWithServer (server: ViteDevServer, chromeOptions: ChromeOptions 
       warn
     )
     try {
+      await scriptResponses.watch(instance._browser, instance.appOrigin)
       await instance.openWindow(path)
     } catch (error) {
       await instance.close()

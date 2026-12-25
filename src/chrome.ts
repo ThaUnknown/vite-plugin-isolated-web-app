@@ -89,6 +89,8 @@ async function startChrome (profileDir: string, options: ChromeOptions): Promise
       // Enables the `PWA` CDP domain.
       '--enable-devtools-pwa-handler',
       '--no-startup-window',
+      // Without the warnings about unsupported switches.
+      '--test-type',
       // "Search in Chrome" adds a system tray icon and a global keyboard shortcut, also in headless mode.
       '--disable-features=OmniboxEverywhere',
       ...(options.presets ?? []).flatMap((preset) => PRESETS[preset]),
@@ -305,7 +307,12 @@ export class IsolatedWebAppChrome {
     // Only one window of a Chrome with a user interface has the focus.
     if (options.shared && (options.headless ?? true)) {
       const { browser, session, release } = await connectToSharedChrome(app, options, warn)
-      return new IsolatedWebAppChrome(appOrigin, browser, session, release)
+      return new IsolatedWebAppChrome(appOrigin, browser, session, async () => {
+        // The uninstall closes the windows later. Until then, a page could connect to the next server on the same port.
+        const windows = browser.targets().filter((target) => isWindowOf(appOrigin, target))
+        await Promise.allSettled(windows.map(async (target) => await (await target.asPage()).close()))
+        await release()
+      })
     }
     const chrome = await ChromeProcess.start(options, warn)
     try {

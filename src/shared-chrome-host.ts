@@ -5,6 +5,7 @@ import { spawn } from 'node:child_process'
 import { rmSync } from 'node:fs'
 import { connect, createServer, type Socket } from 'node:net'
 import { createInterface } from 'node:readline'
+import { setTimeout as delay } from 'node:timers/promises'
 
 import { ChromeProcess, errorMessage, type InstallOptions } from './chrome.ts'
 
@@ -12,6 +13,9 @@ import type { HostMessage } from './shared-chrome.ts'
 
 /** The next test run starts faster if it finds Chrome. */
 const IDLE_TIMEOUT = 10_000
+const CHECK_INTERVAL = 5000
+/** Chrome answers in some milliseconds, also on a busy computer. */
+const ANSWER_TIMEOUT = 15_000
 
 const [address, profileDir, options, detach] = process.argv.slice(2)
 if (detach) {
@@ -38,7 +42,20 @@ function runHost (): void {
   async function startChrome (): Promise<ChromeProcess> {
     const chrome = await ChromeProcess.start(JSON.parse(options), warn, profileDir)
     chrome.browser.once('disconnected', stop)
+    killWhenHung(chrome).catch(stop)
     return chrome
+  }
+
+  /** A Chrome that hangs also stops its clients. Kill it: they fail at once, and new clients get a new Chrome. */
+  async function killWhenHung ({ browser, session }: ChromeProcess): Promise<void> {
+    while (browser.connected) {
+      await delay(CHECK_INTERVAL)
+      try {
+        await session.send('Browser.getVersion', undefined, { timeout: ANSWER_TIMEOUT })
+      } catch {
+        browser.process()?.kill('SIGKILL')
+      }
+    }
   }
 
   async function serve (socket: Socket): Promise<void> {

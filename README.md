@@ -93,19 +93,16 @@ Vite's `server.open` and `--open [path]` open the app window, and `o` opens one 
 // vite.config.ts
 import { defineConfig } from 'vitest/config'
 import { isolatedWebApp } from 'vite-plugin-isolated-web-app'
-import { isolatedWebAppProvider } from 'vite-plugin-isolated-web-app/vitest'
 
 export default defineConfig({
   plugins: [isolatedWebApp()],
   test: {
-    browser: {
-      enabled: true,
-      provider: isolatedWebAppProvider(),
-      instances: [{ browser: 'chrome' }],
-    },
+    browser: { enabled: true },
   },
 })
 ```
+
+The plugin sets `provider` and `instances` if the project does not set them.
 
 ```ts
 // test/app.test.ts
@@ -120,7 +117,7 @@ test('runs in an IWA', () => {
 ### Share one Chrome
 
 ```ts
-provider: isolatedWebAppProvider({ shared: true, presets: ['no-gpu', 'no-background'] }),
+isolatedWebApp({ chrome: { shared: true, presets: ['no-gpu', 'no-background'] } }),
 ```
 
 Without `shared`, each Vitest process starts its own Chrome with its own profile. With `shared`, all processes with the same `browser`, `args`, `flags`, `presets` and `CHROME_PATH` use one headless Chrome. Each process installs its own app, so the origin and the storage of each app stay separate.
@@ -129,7 +126,7 @@ A small background process owns Chrome. It uninstalls the app of a process that 
 
 The profile stays for the next run, in `~/.cache/vite-plugin-isolated-web-app`. The test apps and their storage do not stay. You can delete this directory when no test runs.
 
-* If Chrome crashes, all test runs that use it fail.
+* If Chrome crashes or hangs, all test runs that use it fail. The next run gets a new Chrome.
 * Use the `permissions` option. Do not call `Browser.grantPermissions` in a command: when that process ends, Chrome removes the permissions of all apps.
 
 ### Signed web bundle
@@ -152,6 +149,17 @@ export default defineConfig({
 
 ```sh
 vite build   # dist/app.swbn
+```
+
+To test the installed bundle, open it from a Vitest test in Node.js or from a script:
+
+```ts
+import { launchIsolatedWebApp } from 'vite-plugin-isolated-web-app/launch'
+
+const app = await launchIsolatedWebApp({ bundleFile: 'dist/app.swbn' })
+const page = await app.openWindow()                   // a Puppeteer page
+console.log(await page.title())
+await app.close()
 ```
 
 ### IWA features
@@ -180,7 +188,15 @@ Returns the Vite plugins.
 
 ### isolatedWebAppProvider(\[options])
 
-Returns the Vitest browser provider. Import it from `vite-plugin-isolated-web-app/vitest`. `options` are Chrome options. They override the `chrome` options of the plugin.
+Returns the Vitest browser provider. You need it only for tests with other Chrome options than the dev server. Import it from `vite-plugin-isolated-web-app/vitest`. `options` are Chrome options. They override the `chrome` options of the plugin.
+
+### launchIsolatedWebApp(options)
+
+Installs a signed web bundle in Chrome. Import it from `vite-plugin-isolated-web-app/launch`. It returns a promise of the app: `appOrigin`, `openWindow([path])` and `close()`.
+
+* `bundleFile` — The path of the `.swbn` file. Required.
+* `onWarning` — Gets the warnings. The default is `console.warn`.
+* All Chrome options. See below.
 
 ### Chrome options
 
@@ -216,6 +232,7 @@ To make a key, see [Generate signing keys](https://developer.chrome.com/docs/iwa
 * The app runs under the real IWA CSP and Trusted Types. Inline scripts do not work, for example the React refresh preamble.
 * The plugin turns off the Vite error overlay, because Trusted Types block it.
 * Tests support the viewport and full-page screenshots. Tests do not support `userEvent` or locators such as `page.getByRole`.
+* Chrome loses the scripts of workers in dev mode if a response ends too fast. The dev server ends each script only when Chrome has its headers.
 * The dev server runs a dev mode proxy IWA. Install the `.swbn` file in Chrome to test the real bundle.
 * The plugin patches `vite` and `@vitest/browser`. A new version of them can stop the plugin with "this version of … is not supported".
 * If the process is killed, the next run removes the old profile and uninstalls the app.

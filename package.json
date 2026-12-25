@@ -1,6 +1,6 @@
 {
   "name": "vite-plugin-isolated-web-app",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Vite plugin and Vitest browser provider for Chrome Isolated Web Apps",
   "keywords": [
     "isolated-web-app",
@@ -32,6 +32,10 @@
     "./vitest": {
       "types": "./dist/vitest.d.ts",
       "import": "./dist/vitest.js"
+    },
+    "./launch": {
+      "types": "./dist/launch.d.ts",
+      "import": "./dist/launch.js"
     }
   },
   "files": [

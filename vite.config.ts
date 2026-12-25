@@ -3,7 +3,6 @@ import { generateKeyPairSync } from 'node:crypto'
 import { defineConfig } from 'vitest/config'
 
 import { isolatedWebApp } from './src/index.ts'
-import { isolatedWebAppProvider } from './src/vitest.ts'
 
 export default defineConfig({
   plugins: [
@@ -17,14 +16,14 @@ export default defineConfig({
       chrome: { browser: 'chrome' }
     })
   ],
+  // Only the tests have public files.
+  publicDir: process.env.VITEST ? 'test/public' : undefined,
   // `dist/` is the build output of the plugin itself.
   build: { outDir: 'dist-demo' },
   test: {
     browser: {
       enabled: true,
-      provider: isolatedWebAppProvider(),
-      headless: true,
-      instances: [{ browser: 'chrome' }]
+      headless: true
     }
   }
 })

@@ -28,6 +28,7 @@ class IsolatedWebAppProvider implements BrowserProvider {
   supportsParallelism = false
   _project: TestProject
   _chromeOptions: ChromeOptions
+  _plugin?: IsolatedWebAppPluginApi
   _chrome?: Promise<IsolatedWebAppChrome>
   _pages = new Map<string, Page>()
 
@@ -35,8 +36,8 @@ class IsolatedWebAppProvider implements BrowserProvider {
     this._project = project
     const browser = project.browser
     if (!browser) throw new Error('The isolated-web-app provider needs Vitest browser mode.')
-    const plugin = browser.vite.config.plugins.find((candidate) => candidate.name === PLUGIN_NAME)
-    this._chromeOptions = { ...(plugin?.api as IsolatedWebAppPluginApi | undefined)?.chrome, ...options }
+    this._plugin = browser.vite.config.plugins.find((candidate) => candidate.name === PLUGIN_NAME)?.api as IsolatedWebAppPluginApi | undefined
+    this._chromeOptions = { ...this._plugin?.chrome, ...options }
 
     const registerCommand = browser.registerCommand.bind(browser) as unknown as RegisterInternalCommand
 
@@ -68,15 +69,21 @@ class IsolatedWebAppProvider implements BrowserProvider {
 
   async openPage (sessionId: string, url: string): Promise<void> {
     const devServerUrl = new URL(url)
-    this._chrome ??= IsolatedWebAppChrome.launch(
-      { ...this._chromeOptions, headless: this._project.config.browser.headless, devServerUrl: `${devServerUrl.origin}/` },
-      (message) => this._project.vitest.logger.warn(withLabel('yellow', message))
-    )
+    this._chrome ??= this._launchChrome(`${devServerUrl.origin}/`)
     const chrome = await this._chrome
     await this._pages.get(sessionId)?.close()
     const page = await chrome.openWindow(devServerUrl.pathname + devServerUrl.search)
     await this._reportErrorsUntilConnected(page)
     this._pages.set(sessionId, page)
+  }
+
+  async _launchChrome (devServerUrl: string): Promise<IsolatedWebAppChrome> {
+    const chrome = await IsolatedWebAppChrome.launch(
+      { ...this._chromeOptions, headless: this._project.config.browser.headless, devServerUrl },
+      (message) => this._project.vitest.logger.warn(withLabel('yellow', message))
+    )
+    await this._plugin?.scriptResponses.watch(chrome._browser, chrome.appOrigin)
+    return chrome
   }
 
   /** Vitest reports browser errors only after its client connects. */

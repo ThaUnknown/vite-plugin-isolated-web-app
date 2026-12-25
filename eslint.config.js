@@ -12,6 +12,6 @@ export default [
     }
   },
   {
-    ignores: ['dist-demo/', '.vitest/']
+    ignores: ['dist-demo/', '.vitest/', 'test/public/']
   }
 ]

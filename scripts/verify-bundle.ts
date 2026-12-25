@@ -3,7 +3,7 @@ import { join } from 'node:path'
 
 import { build } from 'vite'
 
-import { IsolatedWebAppChrome } from '../src/chrome.ts'
+import { launchIsolatedWebApp } from '../src/launch.ts'
 
 const outDir = join(import.meta.dirname, '../dist-demo')
 await build({ configFile: join(import.meta.dirname, '../vite.config.ts'), logLevel: 'warn' })
@@ -12,7 +12,7 @@ const files = readdirSync(outDir, { recursive: true })
 console.log(`Build output: ${files.join(', ')}`)
 if (files.length !== 1 || files[0] !== 'app.swbn') throw new Error('The build output must contain only app.swbn.')
 
-const chrome = await IsolatedWebAppChrome.launch({ browser: 'chrome', bundleFile: join(outDir, 'app.swbn') }, console.warn)
+const chrome = await launchIsolatedWebApp({ bundleFile: join(outDir, 'app.swbn') })
 try {
   const page = await chrome.openWindow()
   await page.waitForFunction(() => document.getElementById('features')?.childElementCount === 3, { timeout: 10_000 })
